@@ -1,0 +1,1381 @@
+#!/usr/bin/env python3
+"""KIA EV9 (2024, MV, ccNC) M-CAN HS Read-Only SLCAN Bridge (v0.5.1).
+
+Safety invariants (Fail-Closed Hardware Listen-Only):
+  - Supports dual verified adapters by USB VID:PID + cdc_acm driver:
+      1) WeAct USB2CANFDV2 (`0483:5740`, firmware `WeAct Studio V1.0.0.0-RO`):
+         Verifies `V\\r` contains `WeAct` + `-RO`, verifies `M0\\r` is rejected
+         with BEL (`0x07`), opens strictly with `S6\\r -> Y2\\r -> M1\\r -> A0\\r -> L\\r`.
+      2) MKS CANable V2.0 Pro (`ad50:60c4`, firmware `carrot-b1-slcan-2`):
+         Verifies `V\\r` contains `carrot-b1-slcan-2`, opens strictly via
+         `C\\r -> S6\\r -> M1\\r -> O\\r -> Q\\r` (`QL` Listen-Only check).
+  - Contains ZERO CAN TX frame commands; NEVER falls back to Normal mode.
+  - Completely isolated from pandad / can / sendcan / carstate safety layers.
+  - Publishes validated TBT snapshots atomically to /dev/shm/ev9_mcan_tbt.json.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone, timedelta
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
+
+try:
+  import fcntl
+  import termios
+  import tty
+except ImportError:  # Windows host offline verification (--self-test / py_compile)
+  fcntl = None  # type: ignore[assignment]
+  termios = None  # type: ignore[assignment]
+  tty = None  # type: ignore[assignment]
+
+BRIDGE_VERSION = "v0.5.1.0"
+ALLOWED_USB_IDS = (("0483", "5740"), ("ad50", "60c4"))
+ADAPTER_KIND_BY_USB_ID = {
+  "0483:5740": "weact_ro",
+  "ad50:60c4": "canable_carrot_b1",
+}
+REQUIRED_FW_SUBSTR = b"carrot-b1-slcan-2"
+IPC_PATH = Path("/dev/shm/ev9_mcan_tbt.json")
+PAUSE_FILES = (Path("/data/ev9_mcan_pause"), Path("/tmp/ev9_mcan_pause"))
+
+
+def active_pause_file() -> Path | None:
+  for p in PAUSE_FILES:
+    if p.exists():
+      return p
+  return None
+
+
+def is_paused() -> bool:
+  return active_pause_file() is not None
+
+
+PUBLISH_INTERVAL_S = 0.2
+HEALTH_CHECK_INTERVAL_S = 5.0
+FRAME_STALE_S = 1.0
+MAX_RX_BUFFER = 131072
+
+# 0x4CC (TBT_CORE) verified EV9 icon -> carrot_serv vehicleNaviTurnInfo mapping
+# 1=left, 2=right, 4=right fork, 7=uturn, 8=destination, 9=straight continue (no ATC turn)
+ICON_TO_TURN_INFO = {
+  0x46: 1,  # Left turn
+  0x43: 2,  # Right turn (3 o'clock)
+  0x42: 4,  # Right fork (1 o'clock, verified Run 3/4/5/7)
+  0x48: 7,  # U-turn (verified EV9 M-CAN 06:06..07:05 drive & carstate.py:1975)
+  0x70: 8,  # Destination
+  0x71: 8,  # Destination (verified Run 7 underground ramp entrance & 1st drive)
+  0x72: 8,  # Destination (verified Run 4/6)
+  0x41: 9,  # 12 o'clock straight continue (verified Run 7)
+  0x47: 9,  # Long-distance arterial guidance -> straight continue (blocks false left/fork)
+}
+INACTIVE_ICONS = frozenset((0x00, 0x02, 0x03, 0x08, 0x09))
+
+# Diagnostic-only labels (Run 1-7 verified; zero control impact)
+ICON_NAMES = {
+  0x00: "none",
+  0x02: "reroute_search",
+  0x03: "end",
+  0x08: "idle",
+  0x09: "transition",
+  0x2E: "underpass_branch_near",    # gate=0, az=270(left)/90(right)
+  0x41: "straight_12h",             # Run 7 verified
+  0x42: "right_fork_1h",            # Run 3/4/5/7 verified
+  0x43: "right_turn_3h",            # Run 2-7 verified
+  0x46: "left_turn",                # Run 2-7 verified
+  0x47: "arterial_straight",        # Run 3/4 verified
+  0x48: "uturn",                    # Verified 06:06..07:05 EV9 U-turn
+  0x54: "underpass_right_preview",  # Run 5 verified (1.8km->110m -> 0x2E)
+  0x70: "destination",
+  0x71: "destination",              # Run 7 verified (20m) & 1st drive (170m)
+  0x72: "destination",              # Run 4/6 verified (90->20m)
+}
+
+CAM_TYPE_NAMES = {
+  0x00: "none",
+  0x10: "fixed_cam",                # 600/400m -> 10~20m
+  0x20: "mobile_cam",               # 65535 fixed
+  0x30: "fixed_cam_countdown",      # Run 4(80)/6(60)/7(30->0x60)
+  0x40: "accident_risk",            # Run 6 verified (65535 fixed)
+  0x50: "zone_edge",                # Run 4/6/7 school/speed zone transition
+  0x60: "school_or_signal_cam",     # Run 4/6/7 lim=30
+  0x90: "cam_pass_10m_candidate",   # Run 7 observed (0x10->0x90->0x00)
+  0xB0: "speed_bump",               # Run 4 verified 10/10 (65535 fixed)
+}
+
+
+def dist_to_meters(dist_raw: int, scale: int, dec: int) -> float | None:
+  """Convert v2.2.2 EV9 distance fields to meters (scale 0=m, 1=km+0.1km)."""
+  if dist_raw == 0xFFFF:
+    return None
+  if scale == 0:
+    return float(dist_raw)
+  if scale == 1:
+    dec_clamped = dec if 0 <= dec <= 9 else 0
+    return float(dist_raw * 1000 + dec_clamped * 100)
+  return None
+
+
+def map_icon_to_turn_info(icon: int) -> int:
+  """Map 0x4CC Byte 0 icon to carrot_serv turn_info (-1 = inactive/unmapped)."""
+  if icon in INACTIVE_ICONS:
+    return -1
+  return ICON_TO_TURN_INFO.get(icon, -1)
+
+
+def parse_slcan_std_frame(line: bytes) -> tuple[int, bytes] | None:
+  """Parse 11-bit standard SLCAN frame (`tIIIL...`, DLC 0..8)."""
+  if len(line) < 5 or line[0:1] != b"t":
+    return None
+  try:
+    can_id = int(line[1:4], 16)
+    dlc = int(line[4:5], 16)
+    if dlc < 0 or dlc > 8 or len(line) != (5 + dlc * 2):
+      return None
+    data = bytes.fromhex(line[5:].decode("ascii"))
+    return can_id, data
+  except ValueError:
+    return None
+
+
+def parse_q_status(line: bytes) -> dict | None:
+  """Parse 31-byte carrot-b1-slcan-2 `Q` response (`QL00000...`)."""
+  if len(line) != 31 or not line.startswith(b"Q"):
+    return None
+  mode = line[1:2].decode("ascii", errors="replace")
+  if mode not in ("C", "L", "T", "E"):
+    return None
+  try:
+    state = int(line[2:3].decode("ascii"))
+    seq = int(line[3:7].decode("ascii"), 16)
+    psr = int(line[7:15].decode("ascii"), 16)
+    ir = int(line[15:23].decode("ascii"), 16)
+    ecr = int(line[23:31].decode("ascii"), 16)
+  except ValueError:
+    return None
+  return {
+    "raw": line.decode("ascii", errors="replace"),
+    "mode": mode,
+    "is_listen_only": mode == "L",
+    "is_closed": mode == "C",
+    "state": state,
+    "seq": seq,
+    "psr": psr,
+    "psr_err": psr & 0xE0,  # EP[5] | EW[6] | BO[7]
+    "ir": ir,
+    "ecr": ecr,
+    "tec": ecr & 0xFF,
+    "rec": (ecr >> 8) & 0x7F,
+    "rp": (ecr >> 15) & 1,
+    "cel": (ecr >> 16) & 0xFF,
+  }
+
+
+def verify_usb_identity(port: str) -> tuple[str, str, str]:
+  """Verify port is a cdc_acm ttyACM device matching ALLOWED_USB_IDS (0483:5740 or ad50:60c4)."""
+  path = Path(port).resolve(strict=True)
+  if path.parent != Path("/dev") or not path.name.startswith("ttyACM") or not path.name[6:].isdigit():
+    raise ValueError(f"Unsupported tty device: {path}")
+  device = (Path("/sys/class/tty") / path.name / "device").resolve(strict=True)
+  driver_link = device / "driver"
+  if not driver_link.exists() or driver_link.resolve().name != "cdc_acm":
+    raise ValueError(f"Expected cdc_acm driver for {path}")
+  for parent in device.parents:
+    vid_file = parent / "idVendor"
+    pid_file = parent / "idProduct"
+    if vid_file.is_file() and pid_file.is_file():
+      vid = vid_file.read_text(encoding="ascii").strip().lower()
+      pid = pid_file.read_text(encoding="ascii").strip().lower()
+      if (vid, pid) in ALLOWED_USB_IDS:
+        serial_file = parent / "serial"
+        ser = serial_file.read_text(encoding="ascii").strip() if serial_file.is_file() else ""
+        return str(path), f"{vid}:{pid}", ser
+      break
+  raise ValueError(f"USB VID:PID mismatch on {path} (expected 0483:5740 WeAct or ad50:60c4 CANable2)")
+
+
+def discover_canable_port() -> tuple[str, str, str] | None:
+  """Scan /sys/class/tty/ttyACM* for a matching WeAct RO (0483:5740) or CANable2 (ad50:60c4)."""
+  tty_root = Path("/sys/class/tty")
+  if not tty_root.is_dir():
+    return None
+  for entry in sorted(tty_root.glob("ttyACM*")):
+    dev_path = f"/dev/{entry.name}"
+    if not os.path.exists(dev_path):
+      continue
+    try:
+      return verify_usb_identity(dev_path)
+    except (OSError, ValueError):
+      continue
+  return None
+
+
+class IsoTpReassembler:
+  """Minimal ISO-TP (SF / FF+CF) reassembler for M-CAN 0x6E7 text/icon frames."""
+
+  def __init__(self) -> None:
+    self.expected_len = 0
+    self.next_sn = 1
+    self.buf = bytearray()
+
+  def reset(self) -> None:
+    self.expected_len = 0
+    self.next_sn = 1
+    self.buf.clear()
+
+  def feed(self, payload: bytes) -> bytes | None:
+    if not payload:
+      return None
+    pci_type = payload[0] & 0xF0
+    if pci_type == 0x00:
+      ln = payload[0] & 0x0F
+      self.reset()
+      if 1 <= ln <= len(payload) - 1:
+        return bytes(payload[1 : 1 + ln])
+      return None
+    if pci_type == 0x10:
+      if len(payload) < 3:
+        self.reset()
+        return None
+      total = ((payload[0] & 0x0F) << 8) | payload[1]
+      if total <= 0 or total > 4096:
+        self.reset()
+        return None
+      self.expected_len = total
+      self.buf = bytearray(payload[2:])
+      self.next_sn = 1
+      if len(self.buf) >= self.expected_len:
+        out = bytes(self.buf[: self.expected_len])
+        self.reset()
+        return out
+      return None
+    if pci_type == 0x20:
+      if self.expected_len == 0:
+        return None
+      sn = payload[0] & 0x0F
+      if sn != self.next_sn:
+        self.reset()
+        return None
+      self.next_sn = (self.next_sn + 1) & 0x0F
+      self.buf.extend(payload[1:])
+      if len(self.buf) >= self.expected_len:
+        out = bytes(self.buf[: self.expected_len])
+        self.reset()
+        return out
+      return None
+    self.reset()
+    return None
+
+
+def decode_6e7_payload(msg: bytes) -> tuple[str, tuple[int, ...], str] | None:
+  """Decode EV9 M-CAN 0x6E7 ISO-TP UTF-16LE navigation/maneuver text."""
+  if len(msg) < 3:
+    return None
+  kind = msg[0]
+  if kind == 0xF2:
+    n_icons = msg[1]
+    if n_icons == 0:
+      return "F2_CLEAR", (), ""
+    # EV9 0x6E7 F2 uses a fixed 2-byte icon slot [icon1, icon2] + 0x00 separator when n <= 2.
+    if n_icons <= 2 and len(msg) >= 5 and msg[4] == 0x00:
+      icons = tuple(msg[2 : 2 + n_icons])
+      idx = 5
+    else:
+      icons = tuple(msg[2 : 2 + n_icons]) if 2 + n_icons <= len(msg) else ()
+      idx = 2 + n_icons
+      if idx < len(msg) and msg[idx] == 0x00:
+        idx += 1
+    txt = msg[idx:].decode("utf-16-le", "ignore").rstrip("\x00")
+    return "F2", icons, txt
+  if kind == 0xF4:
+    idx = 2 if (len(msg) >= 2 and msg[1] == 0x00) else 1
+    txt = msg[idx:].decode("utf-16-le", "ignore").rstrip("\x00")
+    return "F4", (), txt
+  return None
+
+
+class MCanDecoder:
+  """Stateful EV9 M-CAN HS frame decoder (100% pure Python, read-only)."""
+
+  def __init__(self) -> None:
+    self.raw_total_frames = 0
+    self._raw_fps_frames = 0
+    self.raw_fps = 0.0
+    self.total_frames = 0
+    self._fps_frames = 0
+    self._fps_t0 = time.monotonic()
+    self.fps = 0.0
+
+    # 0x642 dual gate + reroute recovery latch
+    self.gate_active = False
+    self.gate_ts = 0.0
+    self.gate_on_ts = 0.0
+    self.recovery_pending = False
+
+    # 0x4CC TBT_CORE
+    self.icon = 0
+    self.b12_valid = False
+    self.azimuth_raw = 0
+    self.azimuth_deg = 0.0
+    self.tbt_4cc_scale = 15
+    self.tbt_4cc_dec = 0
+    self.tbt_4cc_dist_raw = 0xFFFF
+    self.tbt_4cc_dist_m: float | None = None
+    self.tbt_4cc_ts = 0.0
+
+    # 0x63E TBT_DIST (1st + 2nd turn distances)
+    self.tbt_63e_scale = 15
+    self.tbt_63e_dec = 0
+    self.tbt_63e_next_scale = 15
+    self.tbt_63e_next_dec = 0
+    self.tbt_63e_dist1_raw = 0xFFFF
+    self.tbt_63e_dist2_raw = 0xFFFF
+    self.tbt_63e_dist_m: float | None = None
+    self.tbt_63e_next_dist_m: float | None = None
+    self.tbt_63e_ts = 0.0
+
+    # 0x6E7 ISO-TP event-driven Korean text & 2nd icon
+    self._isotp_6e7 = IsoTpReassembler()
+    self.tbt_6e7_icon1 = 0
+    self.tbt_6e7_icon2 = 0
+    self.tbt_6e7_text = ""
+    self.tbt_6e7_road_text = ""
+
+    # Auxiliary frames (0x4E7, 0x641, 0x4E8, 0x640)
+    self.cam_type = 0
+    self.warn_b1 = 0
+    self.spd_limit = 0
+    self.spd_ts = 0.0
+    self.cam_dist_m: float | None = None
+    self.cam_dist_ts = 0.0
+    self.dest_dist_m: float | None = None
+    self.eta_h = 0
+    self.eta_m = 0
+    self.dest_ts = 0.0
+    self.lane_dist_m: float | None = None
+    self.lane_ts = 0.0
+
+  def _purge_63e(self) -> None:
+    self.tbt_63e_ts = 0.0
+    self.tbt_63e_scale = 15
+    self.tbt_63e_dec = 0
+    self.tbt_63e_next_scale = 15
+    self.tbt_63e_next_dec = 0
+    self.tbt_63e_dist1_raw = 0xFFFF
+    self.tbt_63e_dist2_raw = 0xFFFF
+    self.tbt_63e_dist_m = None
+    self.tbt_63e_next_dist_m = None
+
+  def _purge_6e7(self) -> None:
+    self._isotp_6e7.reset()
+    self.tbt_6e7_icon1 = 0
+    self.tbt_6e7_icon2 = 0
+    self.tbt_6e7_text = ""
+
+  def note_raw_line(self, now: float | None = None) -> None:
+    if now is None:
+      now = time.monotonic()
+    self.raw_total_frames += 1
+    self._raw_fps_frames += 1
+    dt = now - self._fps_t0
+    if dt >= 1.0:
+      self.raw_fps = round(self._raw_fps_frames / dt, 1)
+      self.fps = round(self._fps_frames / dt, 1)
+      self._raw_fps_frames = 0
+      self._fps_frames = 0
+      self._fps_t0 = now
+
+  def feed(self, can_id: int, data: bytes, now: float | None = None) -> None:
+    if now is None:
+      now = time.monotonic()
+    if len(data) == 8:
+      self.total_frames += 1
+      self._fps_frames += 1
+    dt = now - self._fps_t0
+    if dt >= 1.0:
+      self.raw_fps = round(self._raw_fps_frames / dt, 1)
+      self.fps = round(self._fps_frames / dt, 1)
+      self._raw_fps_frames = 0
+      self._fps_frames = 0
+      self._fps_t0 = now
+
+    if can_id == 0x6E7:
+      msg = self._isotp_6e7.feed(data)
+      if msg is not None:
+        parsed_txt = decode_6e7_payload(msg)
+        if parsed_txt is not None:
+          kind_s, icons, txt = parsed_txt
+          if kind_s == "F2_CLEAR":
+            self.tbt_6e7_icon1 = 0
+            self.tbt_6e7_icon2 = 0
+            self.tbt_6e7_text = ""
+          elif kind_s == "F2":
+            self.tbt_6e7_icon1 = icons[0] if len(icons) >= 1 else 0
+            self.tbt_6e7_icon2 = icons[1] if len(icons) >= 2 else 0
+            self.tbt_6e7_text = txt
+          elif kind_s == "F4":
+            self.tbt_6e7_road_text = txt
+      return
+
+    if len(data) != 8:
+      return
+
+    if can_id == 0x642:
+      # v2.4 Dual Active Gate: Byte 0..1 == 0x0000 AND Byte 2..5 == 0xFFFFFFFF
+      new_gate = (data[0:2] == b"\x00\x00" and data[2:6] == b"\xff\xff\xff\xff")
+      if new_gate and not self.gate_active:
+        # OFF -> ON rising edge (reroute recovery / initial start): hold -1 until synced 0x63E arrives
+        self.gate_on_ts = now
+        self.recovery_pending = True
+        self._purge_63e()
+        self._purge_6e7()
+      elif not new_gate and self.gate_active:
+        # ON -> OFF falling edge: immediately purge stale 0x4CC / 0x63E / 0x6E7
+        self.recovery_pending = False
+        self._purge_63e()
+        self._purge_6e7()
+        self.tbt_4cc_ts = 0.0
+        self.tbt_4cc_dist_m = None
+      self.gate_active = new_gate
+      self.gate_ts = now
+    elif can_id == 0x4CC:
+      self.icon = data[0]
+      self.b12_valid = (data[1:3] == b"\x00\x00")
+      self.azimuth_raw = data[3]
+      self.azimuth_deg = round(data[3] * 7.5, 1)
+      self.tbt_4cc_dist_raw = int.from_bytes(data[4:6], "little")
+      self.tbt_4cc_scale = data[6] & 0x0F
+      self.tbt_4cc_dec = (data[7] >> 4) & 0x0F
+      self.tbt_4cc_dist_m = dist_to_meters(self.tbt_4cc_dist_raw, self.tbt_4cc_scale, self.tbt_4cc_dec)
+      self.tbt_4cc_ts = now
+      # v2.4: 0x02 (reroute/search, 0m) or inactive icons or b[1..2]!=0000 immediately invalidate prior 0x63E
+      if self.icon in INACTIVE_ICONS or not self.b12_valid:
+        self._purge_63e()
+        self._purge_6e7()
+    elif can_id == 0x63E:
+      self.tbt_63e_scale = data[0] & 0x0F
+      self.tbt_63e_dec = (data[0] >> 4) & 0x0F
+      self.tbt_63e_next_scale = data[1] & 0x0F
+      self.tbt_63e_next_dec = (data[1] >> 4) & 0x0F
+      self.tbt_63e_dist1_raw = int.from_bytes(data[2:4], "little")
+      self.tbt_63e_dist2_raw = int.from_bytes(data[4:6], "little")
+      self.tbt_63e_dist_m = dist_to_meters(self.tbt_63e_dist1_raw, self.tbt_63e_scale, self.tbt_63e_dec)
+      self.tbt_63e_next_dist_m = dist_to_meters(self.tbt_63e_dist2_raw, self.tbt_63e_next_scale, self.tbt_63e_next_dec)
+      self.tbt_63e_ts = now
+    elif can_id == 0x4E7:
+      self.cam_type = data[0]
+      self.warn_b1 = data[1]
+      self.spd_limit = data[7]
+      self.spd_ts = now
+    elif can_id == 0x641:
+      raw = int.from_bytes(data[0:2], "little")
+      self.cam_dist_m = dist_to_meters(raw, data[2] & 0x0F, (data[2] >> 4) & 0x0F)
+      self.cam_dist_ts = now
+    elif can_id == 0x4E8:
+      scale = data[0] & 0x0F
+      dec = (data[0] >> 4) & 0x0F
+      self.eta_h = data[1]
+      self.eta_m = data[2]
+      dest_raw = int.from_bytes(data[4:6], "little")
+      self.dest_dist_m = dist_to_meters(dest_raw, scale, dec)
+      self.dest_ts = now
+    elif can_id == 0x640:
+      raw = int.from_bytes(data[0:2], "little")
+      self.lane_dist_m = dist_to_meters(raw, data[2] & 0x0F, (data[2] >> 4) & 0x0F)
+      self.lane_ts = now
+
+    if self.recovery_pending and self.gate_active and self.check_sync(now):
+      self.recovery_pending = False
+
+  def check_sync(self, now: float | None = None) -> bool:
+    """v2.4 unit-corrected 0x4CC <-> 0x63E sync guard + post-gate recovery hold."""
+    if now is None:
+      now = time.monotonic()
+    if self.icon in INACTIVE_ICONS or not self.b12_valid:
+      return False
+    if (now - self.tbt_4cc_ts) > FRAME_STALE_S or (now - self.tbt_63e_ts) > FRAME_STALE_S:
+      return False
+    # v2.4 reroute recovery guard: 0x63E must arrive AFTER 0x642 OFF->ON (+129.6~207.3ms)
+    # and 0x4CC must be from the same recovery wave (0x4CC leads 0x642 ON by +11.8~20.1ms)
+    if self.gate_on_ts > 0.0:
+      if self.tbt_63e_ts < self.gate_on_ts:
+        return False
+      if self.tbt_4cc_ts < (self.gate_on_ts - 0.05):
+        return False
+    if self.tbt_4cc_scale not in (0, 1) or self.tbt_4cc_scale != self.tbt_63e_scale:
+      return False
+    if self.tbt_4cc_dist_m is None or self.tbt_63e_dist_m is None:
+      return False
+    tol = 10.0 if self.tbt_4cc_scale == 0 else 100.0
+    return abs(self.tbt_4cc_dist_m - self.tbt_63e_dist_m) <= tol
+
+  def snapshot(self, *, now: float | None = None, ql_verified: bool = False) -> dict:
+    if now is None:
+      now = time.monotonic()
+    gate_fresh = (now - self.gate_ts) <= FRAME_STALE_S and self.gate_active
+    sync_ok = self.check_sync(now)
+    if sync_ok and gate_fresh:
+      self.recovery_pending = False
+
+    mapped_turn = map_icon_to_turn_info(self.icon) if (now - self.tbt_4cc_ts) <= FRAME_STALE_S else -1
+
+    # On continuous-ON maneuver switches, 0x4CC updates 0.13~0.26s earlier than 0x63E:
+    # keep 1st-turn icon/dist active cleanly (no -1 dropout) while withholding stale 2nd-turn distance
+    # until check_sync() confirms 0x63E caught up. After 0x642 OFF->ON (recovery_pending), require sync_ok first.
+    tbt_ready = bool(
+      ql_verified
+      and gate_fresh
+      and (not self.recovery_pending)
+      and self.b12_valid
+      and (self.icon not in INACTIVE_ICONS)
+      and (now - self.tbt_4cc_ts) <= FRAME_STALE_S
+      and mapped_turn > 0
+      and self.tbt_4cc_dist_m is not None
+    )
+
+    if tbt_ready:
+      turn_info = mapped_turn
+      turn_dist_m = round(self.tbt_4cc_dist_m, 1)  # type: ignore[arg-type]
+      display_type = self.icon
+    else:
+      turn_info = -1
+      turn_dist_m = 0.0
+      display_type = 0
+
+    next_turn_dist_m: float | None = None
+    next_turn_info = -1
+    next_raw_icon = 0
+    if tbt_ready and sync_ok and self.tbt_63e_next_dist_m is not None and self.tbt_63e_next_dist_m > 0.0:
+      next_turn_dist_m = round(self.tbt_63e_next_dist_m, 1)
+      if self.tbt_6e7_icon1 == self.icon and self.tbt_6e7_icon2 != 0:
+        next_raw_icon = self.tbt_6e7_icon2
+        next_turn_info = map_icon_to_turn_info(self.tbt_6e7_icon2)
+
+    spd_fresh = (now - self.spd_ts) <= FRAME_STALE_S
+    tbt_text = self.tbt_6e7_text if (self.tbt_6e7_icon1 == self.icon and self.tbt_6e7_text) else self.tbt_6e7_road_text
+
+    return {
+      "gate_active": gate_fresh,
+      "sync_ok": sync_ok,
+      "tbt_ready": tbt_ready,
+      "recovery_pending": self.recovery_pending,
+      "turn_info": turn_info,
+      "turn_dist_m": turn_dist_m,
+      "display_type": display_type,
+      "next_turn_info": next_turn_info,
+      "next_turn_dist_m": next_turn_dist_m,
+      "next_raw_icon": f"0x{next_raw_icon:02X}" if next_raw_icon else "0x00",
+      "tbt_text": tbt_text,
+      "raw_icon": f"0x{self.icon:02X}",
+      "icon_name": ICON_NAMES.get(self.icon, "unknown"),
+      "azimuth_deg": self.azimuth_deg,
+      "raw_4cc_scale": self.tbt_4cc_scale,
+      "raw_4cc_dist_m": self.tbt_4cc_dist_m,
+      "raw_63e_scale": self.tbt_63e_scale,
+      "raw_63e_dist_m": self.tbt_63e_dist_m,
+      "spd_limit": self.spd_limit if spd_fresh else 0,
+      "cam_type": f"0x{self.cam_type:02X}" if spd_fresh else "0x00",
+      "cam_type_name": CAM_TYPE_NAMES.get(self.cam_type, "unknown") if spd_fresh else "none",
+      "warn_b1": f"0x{self.warn_b1:02X}" if spd_fresh else "0x00",
+      "overspeed_pulse": bool(spd_fresh and self.warn_b1 == 0x10),
+      "cam_dist_m": round(self.cam_dist_m, 1) if (self.cam_dist_m is not None and (now - self.cam_dist_ts) <= FRAME_STALE_S) else None,
+      "dest_dist_m": round(self.dest_dist_m, 1) if (self.dest_dist_m is not None and (now - self.dest_ts) <= FRAME_STALE_S) else None,
+      "eta_h": self.eta_h if (now - self.dest_ts) <= FRAME_STALE_S else 0,
+      "eta_m": self.eta_m if (now - self.dest_ts) <= FRAME_STALE_S else 0,
+      "lane_dist_m": round(self.lane_dist_m, 1) if (self.lane_dist_m is not None and (now - self.lane_ts) <= FRAME_STALE_S) else None,
+      "raw_fps": self.raw_fps,
+      "raw_total_frames": self.raw_total_frames,
+      "std8_fps": self.fps,
+      "std8_total_frames": self.total_frames,
+      "fps": self.raw_fps if self.raw_total_frames > 0 else self.fps,
+      "total_frames": self.raw_total_frames if self.raw_total_frames > 0 else self.total_frames,
+    }
+
+
+def atomic_write_ipc(payload: dict, path: Path = IPC_PATH) -> None:
+  tmp = path.with_suffix(".json.tmp")
+  tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+  try:
+    os.chmod(tmp, 0o644)
+  except OSError:
+    pass
+  os.replace(tmp, path)
+
+
+KST_TZ = timezone(timedelta(hours=9))
+EVENT_LOG_DIR = Path("/data/ev9_mcan_logs")
+EVENT_LOG_MAX_FILES = 50
+EVENT_LOG_MAX_TOTAL_BYTES = 10 * 1024 * 1024   # 10 MiB total cap across all drive logs
+EVENT_LOG_MAX_SINGLE_BYTES = 2 * 1024 * 1024   # 2 MiB hard cap per single drive file
+EVENT_LOG_HEARTBEAT_S = 5.0
+
+
+class MCanEventLogger:
+  """Lightweight per-drive JSONL logger for raw 0x4CC / 0x4E7 M-CAN events.
+
+  - Creates one file per Listen-Only session:
+      /data/ev9_mcan_logs/YYYYMMDD_HHMMSS.jsonl (KST)
+  - Logs only on state/code change (+ 5s active heartbeat while guidance/warning active).
+  - Strictly fail-safe: all I/O wrapped in try/except; never affects CAN bridge operation.
+  - Automatically prunes oldest files to enforce max 50 files and 10 MiB total cap.
+  """
+
+  def __init__(
+    self,
+    log_dir: Path = EVENT_LOG_DIR,
+    max_files: int = EVENT_LOG_MAX_FILES,
+    max_total_bytes: int = EVENT_LOG_MAX_TOTAL_BYTES,
+    max_single_bytes: int = EVENT_LOG_MAX_SINGLE_BYTES,
+    heartbeat_s: float = EVENT_LOG_HEARTBEAT_S,
+  ) -> None:
+    self.log_dir = Path(log_dir)
+    self.max_files = max_files
+    self.max_total_bytes = max_total_bytes
+    self.max_single_bytes = max_single_bytes
+    self.heartbeat_s = heartbeat_s
+    self.path: Path | None = None
+    self._fh = None
+    self._bytes_written = 0
+    self._last_sig: tuple | None = None
+    self._last_hb_mono = 0.0
+    self._capped = False
+
+  @staticmethod
+  def _kst_str(ts_wall: float) -> str:
+    return datetime.fromtimestamp(ts_wall, tz=KST_TZ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+  def _prune(self) -> None:
+    try:
+      if not self.log_dir.exists():
+        return
+      files = sorted(
+        (f for f in self.log_dir.glob("*.jsonl") if f.is_file()),
+        key=lambda f: f.stat().st_mtime,
+      )
+      while len(files) >= self.max_files and files:
+        victim = files.pop(0)
+        try:
+          victim.unlink(missing_ok=True)
+        except OSError:
+          pass
+      total = 0
+      sizes: list[tuple[Path, int]] = []
+      for f in files:
+        try:
+          sz = f.stat().st_size
+          sizes.append((f, sz))
+          total += sz
+        except OSError:
+          pass
+      while total > self.max_total_bytes and sizes:
+        victim, sz = sizes.pop(0)
+        try:
+          victim.unlink(missing_ok=True)
+          total -= sz
+        except OSError:
+          break
+    except Exception:
+      pass
+
+  def _write_line(self, obj: dict) -> None:
+    if self._fh is None or self._capped:
+      return
+    try:
+      line = json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+      raw = line.encode("utf-8")
+      if (self._bytes_written + len(raw)) > self.max_single_bytes:
+        self._capped = True
+        return
+      self._fh.write(raw)
+      self._fh.flush()
+      self._bytes_written += len(raw)
+    except Exception:
+      pass
+
+  def start(self, *, port: str, firmware: str, q_raw: str, ts_wall: float | None = None) -> Path | None:
+    self.close()
+    try:
+      now_wall = time.time() if ts_wall is None else ts_wall
+      self.log_dir.mkdir(parents=True, exist_ok=True)
+      self._prune()
+      stamp = datetime.fromtimestamp(now_wall, tz=KST_TZ).strftime("%Y%m%d_%H%M%S")
+      cand = self.log_dir / f"{stamp}.jsonl"
+      suffix = 1
+      while cand.exists() and suffix < 100:
+        cand = self.log_dir / f"{stamp}_{suffix:02d}.jsonl"
+        suffix += 1
+      self._fh = open(cand, "ab")
+      self.path = cand
+      self._bytes_written = 0
+      self._last_sig = None
+      self._last_hb_mono = time.monotonic()
+      self._capped = False
+      self._write_line({
+        "kst": self._kst_str(now_wall),
+        "ts": round(now_wall, 3),
+        "evt": "open",
+        "ver": BRIDGE_VERSION,
+        "port": port,
+        "fw": firmware,
+        "q": q_raw,
+      })
+      return self.path
+    except Exception:
+      self._fh = None
+      self.path = None
+      return None
+
+  def record(self, payload: dict, now_mono: float | None = None) -> bool:
+    if self._fh is None or self._capped:
+      return False
+    try:
+      mono = time.monotonic() if now_mono is None else now_mono
+      raw_icon = str(payload.get("raw_icon", "0x00"))
+      ti = int(payload.get("turn_info", -1))
+      next_ti = int(payload.get("next_turn_info", -1))
+      gate = bool(payload.get("gate_active", False))
+      sync = bool(payload.get("sync_ok", False))
+      ready = bool(payload.get("tbt_ready", False))
+      disp = int(payload.get("display_type", 0))
+      az = round(float(payload.get("azimuth_deg", 0.0)), 1)
+      cam = str(payload.get("cam_type", "0x00"))
+      lim = int(payload.get("spd_limit", 0))
+      paused = bool(payload.get("paused", False))
+
+      sig = (raw_icon, ti, gate, sync, disp, az, cam, lim, paused, ready, next_ti)
+      evt = ""
+      if self._last_sig is None:
+        evt = "init"
+      elif sig != self._last_sig:
+        if sig[0] != self._last_sig[0] or sig[1] != self._last_sig[1]:
+          evt = "icon"
+        elif sig[6] != self._last_sig[6] or sig[7] != self._last_sig[7]:
+          evt = "cam"
+        elif sig[2] != self._last_sig[2] or sig[3] != self._last_sig[3] or sig[9] != self._last_sig[9]:
+          evt = "gate"
+        else:
+          evt = "state"
+      else:
+        active = gate or raw_icon != "0x00" or cam != "0x00"
+        if active and (mono - self._last_hb_mono) >= self.heartbeat_s:
+          evt = "hb"
+
+      if not evt:
+        return False
+
+      ts_wall = float(payload.get("ts_wall", time.time()))
+      self._write_line({
+        "kst": self._kst_str(ts_wall),
+        "ts": round(ts_wall, 3),
+        "evt": evt,
+        "icon": raw_icon,
+        "icon_name": payload.get("icon_name", "none"),
+        "ti": ti,
+        "dist_m": payload.get("turn_dist_m", 0.0),
+        "next_ti": next_ti,
+        "next_dist_m": payload.get("next_turn_dist_m"),
+        "raw_4cc_dist_m": payload.get("raw_4cc_dist_m"),
+        "raw_63e_dist_m": payload.get("raw_63e_dist_m"),
+        "gate": 1 if gate else 0,
+        "sync": 1 if sync else 0,
+        "ready": 1 if ready else 0,
+        "disp": disp,
+        "az": az,
+        "cam": cam,
+        "cam_name": payload.get("cam_type_name", "none"),
+        "warn_b1": payload.get("warn_b1", "0x00"),
+        "lim": lim,
+        "cam_dist": payload.get("cam_dist_m"),
+      })
+      self._last_sig = sig
+      self._last_hb_mono = mono
+      return True
+    except Exception:
+      return False
+
+  def close(self, *, qc: dict | None = None, decoder: MCanDecoder | None = None) -> None:
+    if self._fh is None:
+      return
+    try:
+      now_wall = time.time()
+      self._write_line({
+        "kst": self._kst_str(now_wall),
+        "ts": round(now_wall, 3),
+        "evt": "close",
+        "qc": bool(qc["is_closed"]) if qc else False,
+        "q": qc["raw"] if qc else "",
+        "tec": qc["tec"] if qc else 0,
+        "rec": qc["rec"] if qc else 0,
+        "rp": qc["rp"] if qc else 0,
+        "cel": qc["cel"] if qc else 0,
+        "frames": decoder.total_frames if decoder is not None else 0,
+        "raw_frames": decoder.raw_total_frames if decoder is not None else 0,
+      })
+    except Exception:
+      pass
+    finally:
+      try:
+        self._fh.close()
+      except Exception:
+        pass
+      self._fh = None
+
+
+ALLOWED_SLCAN_CTRL_CMDS = frozenset((
+  b"V\r", b"C\r", b"S6\r", b"Y2\r", b"M0\r", b"M1\r", b"A0\r", b"O\r", b"L\r", b"Q\r"
+))
+
+
+class FailClosedSlcanSession:
+  """Fail-Closed Listen-Only SLCAN session for WeAct RO (`0483:5740`) and CANable2 (`ad50:60c4`)."""
+
+  def __init__(self, port: str, usb_id: str, usb_serial: str) -> None:
+    self.port = port
+    self.usb_id = usb_id
+    self.usb_serial = usb_serial
+    self.adapter_kind = ADAPTER_KIND_BY_USB_ID.get(usb_id, "unknown")
+    self.fd: int | None = None
+    self.rx_buf = bytearray()
+    self.firmware = ""
+    self.last_q: dict | None = None
+    self.ql_verified = False
+
+  def _configure_serial(self, fd: int) -> None:
+    if tty is None or termios is None:
+      raise RuntimeError("POSIX tty/termios is required for serial port configuration")
+    tty.setraw(fd)
+    attrs = termios.tcgetattr(fd)
+    baud = getattr(termios, "B1000000", termios.B115200) if self.adapter_kind == "weact_ro" else termios.B115200
+    attrs[4] = baud  # ispeed
+    attrs[5] = baud  # ospeed
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+
+  def _raw_write(self, data: bytes) -> int:
+    if self.fd is None:
+      raise OSError("Serial port is not open")
+    return os.write(self.fd, data)
+
+  def _raw_read(self, timeout: float) -> bytes:
+    if self.fd is None:
+      return b""
+    rlist, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
+    if not rlist:
+      return b""
+    try:
+      chunk = os.read(self.fd, 4096)
+    except BlockingIOError:
+      return b""
+    if not chunk:
+      raise OSError("CAN USB adapter disconnected")
+    return chunk
+
+  def _flush_rx(self) -> None:
+    if self.fd is not None and termios is not None:
+      termios.tcflush(self.fd, termios.TCIFLUSH)
+    self.rx_buf.clear()
+
+  def _write_ctrl(self, cmd: bytes) -> None:
+    # Hard guardrail: ONLY allow verified non-TX control commands (ZERO CAN TX)
+    if cmd not in ALLOWED_SLCAN_CTRL_CMDS:
+      raise RuntimeError(f"Blocked non-whitelisted SLCAN command: {cmd!r}")
+    written = self._raw_write(cmd)
+    if written != len(cmd):
+      raise OSError(f"Incomplete write for {cmd!r}")
+
+  def _read_lines(self, timeout: float) -> list[bytes]:
+    chunk = self._raw_read(timeout)
+    if not chunk:
+      return []
+    self.rx_buf.extend(chunk)
+    if len(self.rx_buf) > MAX_RX_BUFFER:
+      self.rx_buf.clear()
+      raise ValueError("CAN adapter RX buffer overflow")
+    lines: list[bytes] = []
+    while b"\r" in self.rx_buf:
+      line, _, tail = self.rx_buf.partition(b"\r")
+      self.rx_buf = bytearray(tail)
+      if line:
+        lines.append(bytes(line))
+    return lines
+
+  def _read_raw_until(self, predicate, timeout: float = 0.25) -> bytes:
+    """Read raw bytes until predicate(rx_buf) holds or timeout expires (handles non-CR BEL 0x07)."""
+    deadline = time.monotonic() + timeout
+    while not predicate(self.rx_buf):
+      rem = deadline - time.monotonic()
+      if rem <= 0:
+        break
+      chunk = self._raw_read(min(0.05, rem))
+      if chunk:
+        self.rx_buf.extend(chunk)
+        if len(self.rx_buf) > MAX_RX_BUFFER:
+          self.rx_buf.clear()
+          raise ValueError("CAN adapter RX buffer overflow")
+    out = bytes(self.rx_buf)
+    self.rx_buf.clear()
+    return out
+
+  def _wait_for_cr_ack(self, cmd_label: str, timeout: float = 0.25, allow_stream: bool = False) -> None:
+    """Wait for CR (0x0D) acknowledgment on WeAct SLCAN commands; abort on BEL (0x07)."""
+    raw = self._read_raw_until(lambda b: (b"\x07" in b) or (b"\r" in b), timeout=timeout)
+    if b"\x07" in raw and not raw.startswith(b"\r"):
+      raise RuntimeError(f"SLCAN command {cmd_label!r} returned error BEL(0x07): {raw!r}")
+    if b"\r" not in raw:
+      raise TimeoutError(f"Timed out waiting for CR ack on {cmd_label!r}: {raw!r}")
+    if allow_stream:
+      _, _, tail = raw.partition(b"\r")
+      if tail:
+        self.rx_buf.extend(tail)
+
+  def _wait_for_version(self, timeout: float = 0.6) -> bytes:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+      for line in self._read_lines(min(0.05, deadline - time.monotonic())):
+        if (
+          REQUIRED_FW_SUBSTR in line
+          or b"weact" in line.lower()
+          or b"canable" in line.lower()
+          or line.startswith(b"V")
+        ):
+          return line
+    raise TimeoutError("Timed out waiting for V\\r firmware version response")
+
+  def _wait_for_q(self, timeout: float = 0.5, decoder: MCanDecoder | None = None) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+      for line in self._read_lines(min(0.05, deadline - time.monotonic())):
+        q = parse_q_status(line)
+        if q is not None:
+          self.last_q = q
+          return q
+        if decoder is not None:
+          decoder.note_raw_line()
+          parsed = parse_slcan_std_frame(line)
+          if parsed is not None:
+            decoder.feed(parsed[0], parsed[1])
+    raise TimeoutError("Timed out waiting for Q\\r status response")
+
+  def _ensure_port_access(self) -> None:
+    """AGNOS has no udev/mdev; fix root:root 0600 on verified adapter via sudo -n."""
+    gid = str(os.getgid())
+    subprocess.run(["sudo", "-n", "chown", f"0:{gid}", self.port], check=False, timeout=3)
+    subprocess.run(["sudo", "-n", "chmod", "0660", self.port], check=False, timeout=3)
+
+  def open_listen_only(self) -> None:
+    """Execute hardware-specific Fail-Closed Listen-Only verification & open sequence."""
+    if fcntl is None:
+      raise RuntimeError("POSIX fcntl is required to lock hardware serial port")
+    try:
+      fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    except PermissionError:
+      self._ensure_port_access()
+      fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+      fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      self._configure_serial(fd)
+      self.fd = fd
+      self._open_session_on_ready_fd()
+    except BaseException:
+      self.close()
+      raise
+
+  def _open_session_on_ready_fd(self) -> None:
+    """Run adapter-specific Fail-Closed handshake on already-opened channel."""
+    if self.adapter_kind == "weact_ro":
+      # Step 1: Close any active stream, flush input, verify `WeAct ... -RO` firmware
+      self._write_ctrl(b"C\r")
+      time.sleep(0.04)
+      self._flush_rx()
+      self._write_ctrl(b"V\r")
+      fw_line = self._wait_for_version(timeout=0.6)
+      self.firmware = fw_line.decode("ascii", errors="replace").strip()
+      if b"WeAct" not in fw_line or b"-RO" not in fw_line:
+        self._safe_abort_close()
+        raise RuntimeError(
+          f"WeAct firmware mismatch: {self.firmware!r} (required: WeAct hardware Read-Only '-RO')"
+        )
+
+      # Step 2: Runtime Fail-Closed check — M0 (Normal mode) MUST be rejected with BEL (0x07, no CR)
+      self._flush_rx()
+      self._write_ctrl(b"M0\r")
+      m0_resp = self._read_raw_until(lambda b: b"\x07" in b or b"\r" in b, timeout=0.25)
+      if b"\x07" not in m0_resp:
+        self._safe_abort_close()
+        raise RuntimeError(
+          f"Fail-Closed abort: WeAct -RO firmware did not reject M0 with BEL(0x07) -> {m0_resp!r}"
+        )
+
+      # Step 3: Clean OFF_BUS -> 500k (S6) -> 2M (Y2) -> Silent (M1) -> Retry OFF (A0) -> Listen-Only (L)
+      for cmd_bytes, label in (
+        (b"C\r", "C"),
+        (b"S6\r", "S6"),
+        (b"Y2\r", "Y2"),
+        (b"M1\r", "M1"),
+        (b"A0\r", "A0"),
+      ):
+        self._flush_rx()
+        self._write_ctrl(cmd_bytes)
+        self._wait_for_cr_ack(label, timeout=0.25)
+
+      self._flush_rx()
+      self._write_ctrl(b"L\r")
+      self._wait_for_cr_ack("L", timeout=0.25, allow_stream=True)
+
+      self.last_q = {
+        "raw": "WEACT_RO_M1_VERIFIED",
+        "mode": "L",
+        "is_listen_only": True,
+        "is_closed": False,
+        "state": 1,
+        "seq": 0,
+        "psr": 0,
+        "psr_err": 0,
+        "ir": 0,
+        "ecr": 0,
+        "tec": 0,
+        "rec": 0,
+        "rp": 0,
+        "cel": 0,
+      }
+      self.ql_verified = True
+      return
+
+    if self.adapter_kind == "canable_carrot_b1":
+      # Step 1: Close any prior state and verify firmware (`carrot-b1-slcan-2`)
+      self._write_ctrl(b"C\r")
+      time.sleep(0.03)
+      self._flush_rx()
+      self._write_ctrl(b"V\r")
+      fw_line = self._wait_for_version(timeout=0.6)
+      self.firmware = fw_line.decode("ascii", errors="replace").strip()
+      if REQUIRED_FW_SUBSTR not in fw_line:
+        self._safe_abort_close()
+        raise RuntimeError(f"Firmware mismatch: {self.firmware!r} (required: carrot-b1-slcan-2)")
+
+      # Step 2: C -> S6 (500kbps) -> M1 (Listen-Only) -> O (Open) -> Q (Status)
+      for cmd in (b"C\r", b"S6\r", b"M1\r", b"O\r"):
+        self._write_ctrl(cmd)
+        time.sleep(0.02)
+      self._write_ctrl(b"Q\r")
+      q = self._wait_for_q(timeout=0.6)
+
+      # Step 3: Strict QL verification (NO Normal mode fallback)
+      if not q["is_listen_only"]:
+        self._safe_abort_close()
+        raise RuntimeError(f"Fail-Closed abort: Q\\r returned {q['raw']!r} (expected QL*)")
+      self.ql_verified = True
+      return
+
+    raise RuntimeError(f"Unsupported USB adapter identity: {self.usb_id} ({self.adapter_kind})")
+
+  def poll_frames(self, decoder: MCanDecoder, timeout: float = 0.05) -> None:
+    for line in self._read_lines(timeout):
+      if line.startswith(b"Q"):
+        q = parse_q_status(line)
+        if q is not None:
+          self.last_q = q
+          if not q["is_listen_only"]:
+            self.ql_verified = False
+            raise RuntimeError(f"Hardware left Listen-Only mode: {q['raw']!r}")
+        continue
+      decoder.note_raw_line()
+      parsed = parse_slcan_std_frame(line)
+      if parsed is not None:
+        decoder.feed(parsed[0], parsed[1])
+
+  def health_check(self, decoder: MCanDecoder) -> dict | None:
+    """Enforce adapter health. CANable2 queries Q\\r; WeAct RO relies on hardware M1 + USB liveness."""
+    if not self.ql_verified or self.fd is None:
+      self.ql_verified = False
+      raise RuntimeError("Health check failed: session not active")
+
+    if self.adapter_kind == "weact_ro":
+      # WeAct -RO has no Q\r command (and its E\r command lacks trailing \r).
+      # Hardware Bus Monitoring + RX liveness is guarded by open_listen_only() + _raw_read() disconnect detection.
+      return self.last_q
+
+    self._write_ctrl(b"Q\r")
+    q = self._wait_for_q(timeout=0.5, decoder=decoder)
+    if not q["is_listen_only"]:
+      self.ql_verified = False
+      raise RuntimeError(f"Health check failed: mode={q['raw']!r} (expected QL*)")
+    if q["psr_err"] != 0:
+      self.ql_verified = False
+      raise RuntimeError(f"Health check failed: PSR bus error (PSR=0x{q['psr']:08X})")
+    if (q["ecr"] & 0xFFFF) != 0:
+      self.ql_verified = False
+      raise RuntimeError(
+        f"Health check failed: CAN error counter non-zero "
+        f"(TEC={q['tec']} REC={q['rec']} RP={q['rp']} ECR=0x{q['ecr']:08X})"
+      )
+    return q
+
+  def _safe_abort_close(self) -> None:
+    if self.fd is None:
+      return
+    try:
+      self._write_ctrl(b"C\r")
+    except OSError:
+      pass
+
+  def close(self) -> dict | None:
+    """Send C\\r (and Q\\r QC check on CANable2) and release fd."""
+    qc = None
+    self.ql_verified = False
+    if self.fd is not None:
+      try:
+        self._write_ctrl(b"C\r")
+        time.sleep(0.03 if self.adapter_kind == "weact_ro" else 0.02)
+        if self.adapter_kind == "weact_ro":
+          qc = {
+            "raw": "WEACT_RO_CLOSED",
+            "mode": "C",
+            "is_listen_only": False,
+            "is_closed": True,
+            "psr": 0,
+            "ir": 0,
+            "ecr": 0,
+            "tec": 0,
+            "rec": 0,
+            "rp": 0,
+            "cel": 0,
+          }
+        else:
+          self._write_ctrl(b"Q\r")
+          qc = self._wait_for_q(timeout=0.35)
+      except Exception:
+        pass
+      try:
+        os.close(self.fd)
+      except OSError:
+        pass
+      self.fd = None
+    return qc
+
+
+def build_ipc_payload(
+  *,
+  alive: bool,
+  ql_verified: bool,
+  port: str = "",
+  usb_id: str = "",
+  firmware: str = "",
+  last_q: dict | None = None,
+  decoder: MCanDecoder | None = None,
+  error: str = "",
+) -> dict:
+  now_mono = time.monotonic()
+  snap = decoder.snapshot(now=now_mono, ql_verified=ql_verified) if decoder is not None else {
+    "gate_active": False,
+    "sync_ok": False,
+    "tbt_ready": False,
+    "recovery_pending": False,
+    "turn_info": -1,
+    "turn_dist_m": 0.0,
+    "display_type": 0,
+    "next_turn_info": -1,
+    "next_turn_dist_m": None,
+    "next_raw_icon": "0x00",
+    "tbt_text": "",
+    "raw_icon": "0x00",
+    "icon_name": "none",
+    "azimuth_deg": 0.0,
+    "raw_4cc_scale": 15,
+    "raw_4cc_dist_m": None,
+    "raw_63e_scale": 15,
+    "raw_63e_dist_m": None,
+    "spd_limit": 0,
+    "cam_type": "0x00",
+    "cam_type_name": "none",
+    "warn_b1": "0x00",
+    "overspeed_pulse": False,
+    "cam_dist_m": None,
+    "dest_dist_m": None,
+    "eta_h": 0,
+    "eta_m": 0,
+    "lane_dist_m": None,
+    "raw_fps": 0.0,
+    "raw_total_frames": 0,
+    "std8_fps": 0.0,
+    "std8_total_frames": 0,
+    "fps": 0.0,
+    "total_frames": 0,
+  }
+  return {
+    "version": BRIDGE_VERSION,
+    "alive": alive,
+    "paused": is_paused(),
+    "ql_verified": ql_verified,
+    "adapter_kind": ADAPTER_KIND_BY_USB_ID.get(usb_id, "") if usb_id else "",
+    "ts_mono": round(now_mono, 3),
+    "ts_wall": round(time.time(), 3),
+    "port": port,
+    "usb_id": usb_id,
+    "firmware": firmware,
+    "q_raw": last_q["raw"] if last_q else "",
+    "psr": f"0x{last_q['psr']:08X}" if last_q else "0x00000000",
+    "ir": f"0x{last_q['ir']:08X}" if last_q else "0x00000000",
+    "ecr": f"0x{last_q['ecr']:08X}" if last_q else "0x00000000",
+    "tec": last_q["tec"] if last_q else 0,
+    "rec": last_q["rec"] if last_q else 0,
+    "rp": last_q["rp"] if last_q else 0,
+    "cel": last_q["cel"] if last_q else 0,
+    "error": error,
+    **snap,
+  }
+
+
+def run_bridge(port_override: str | None = None, once_seconds: float | None = None) -> int:
+  stop = False
+
+  def _handle_sig(_signum: int, _frame: object) -> None:
+    nonlocal stop
+    stop = True
+
+  signal.signal(signal.SIGTERM, _handle_sig)
+  signal.signal(signal.SIGINT, _handle_sig)
+
+  t_start = time.monotonic()
+  last_err_log = ""
+
+  while not stop:
+    if once_seconds is not None and (time.monotonic() - t_start) >= once_seconds:
+      break
+
+    pf = active_pause_file()
+    if pf is not None:
+      if last_err_log != "paused":
+        print(f"[ev9_mcan_bridge] PAUSED ({pf}); serial port released", flush=True)
+        last_err_log = "paused"
+      atomic_write_ipc(build_ipc_payload(alive=False, ql_verified=False, error="paused"))
+      time.sleep(0.5)
+      continue
+
+    try:
+      if port_override:
+        found = verify_usb_identity(port_override)
+      else:
+        found = discover_canable_port()
+    except (OSError, ValueError) as exc:
+      err = str(exc)
+      if err != last_err_log:
+        print(f"[ev9_mcan_bridge] {err}", file=sys.stderr, flush=True)
+        last_err_log = err
+      atomic_write_ipc(build_ipc_payload(alive=False, ql_verified=False, error=err))
+      time.sleep(2.0)
+      continue
+
+    if found is None:
+      err = "M-CAN USB adapter (0483:5740 WeAct RO / ad50:60c4 CANable2) not detected"
+      if err != last_err_log:
+        print(f"[ev9_mcan_bridge] {err}; waiting...", file=sys.stderr, flush=True)
+        last_err_log = err
+      atomic_write_ipc(build_ipc_payload(alive=False, ql_verified=False, error=err))
+      time.sleep(2.0)
+      continue
+
+    port, usb_id, usb_serial = found
+    session = FailClosedSlcanSession(port, usb_id, usb_serial)
+    decoder = MCanDecoder()
+    event_logger = MCanEventLogger()
+
+    try:
+      session.open_listen_only()
+      last_err_log = ""
+      log_path = event_logger.start(
+        port=port,
+        firmware=session.firmware,
+        q_raw=session.last_q["raw"] if session.last_q else "",
+      )
+      print(
+        f"[ev9_mcan_bridge] OPEN PASS kind={session.adapter_kind} port={port} usb={usb_id} "
+        f"fw={session.firmware} q={session.last_q['raw'] if session.last_q else ''} "
+        f"log={log_path if log_path else 'disabled'}",
+        flush=True,
+      )
+      last_pub = 0.0
+      last_hc = time.monotonic()
+
+      while not stop:
+        if is_paused():
+          break
+        now = time.monotonic()
+        if once_seconds is not None and (now - t_start) >= once_seconds:
+          stop = True
+          break
+
+        session.poll_frames(decoder, timeout=0.05)
+
+        now = time.monotonic()
+        if (now - last_hc) >= HEALTH_CHECK_INTERVAL_S:
+          session.health_check(decoder)
+          last_hc = now
+
+        if (now - last_pub) >= PUBLISH_INTERVAL_S:
+          payload = build_ipc_payload(
+            alive=True,
+            ql_verified=session.ql_verified,
+            port=port,
+            usb_id=usb_id,
+            firmware=session.firmware,
+            last_q=session.last_q,
+            decoder=decoder,
+          )
+          atomic_write_ipc(payload)
+          event_logger.record(payload, now_mono=now)
+          last_pub = now
+
+    except PermissionError as exc:
+      err = f"Permission denied on {port} (run setup_mcan_udev.sh): {exc}"
+      if err != last_err_log:
+        print(f"[ev9_mcan_bridge] {err}", file=sys.stderr, flush=True)
+        last_err_log = err
+      atomic_write_ipc(build_ipc_payload(alive=False, ql_verified=False, port=port, usb_id=usb_id, error=err))
+      time.sleep(3.0)
+    except Exception as exc:
+      err = str(exc)
+      if err != last_err_log:
+        print(f"[ev9_mcan_bridge] Session closed/aborted: {err}", file=sys.stderr, flush=True)
+        last_err_log = err
+      atomic_write_ipc(build_ipc_payload(alive=False, ql_verified=False, port=port, usb_id=usb_id, error=err))
+      time.sleep(2.0)
+    finally:
+      qc = session.close()
+      event_logger.close(qc=qc, decoder=decoder)
+      if qc is not None:
+        print(
+          f"[ev9_mcan_bridge] CLOSED port={port} q={qc['raw']} (QC={qc['is_closed']})",
+          flush=True,
+        )
+      paused_now = is_paused()
+      atomic_write_ipc(
+        build_ipc_payload(
+          alive=False,
+          ql_verified=False,
+          port="" if paused_now else port,
+          usb_id="" if paused_now else usb_id,
+          last_q=qc,
+          error="paused" if paused_now else "",
+        )
+      )
+
+  return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(description="KIA EV9 M-CAN HS Read-Only SLCAN Bridge")
+  parser.add_argument("--port", default=None, help="Explicit /dev/ttyACM* path (checks 0483:5740 or ad50:60c4)")
+  parser.add_argument("--once", type=float, default=None, help="Run for N seconds then exit cleanly (QC check)")
+  args, _unknown = parser.parse_known_args(argv)
+  return run_bridge(port_override=args.port, once_seconds=args.once)
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

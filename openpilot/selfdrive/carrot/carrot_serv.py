@@ -1810,6 +1810,40 @@ class CarrotServ:
       8: ("arrive", "straight"),
     }.get(int(turn_info), ("invalid", ""))
 
+  EV9_MCAN_IPC_PATH = "/dev/shm/ev9_mcan_tbt.json"
+
+  def _merge_ev9_mcan_tbt(self, turn_info, turn_dist, display_type, horizon_turn):
+    try:
+      with open(self.EV9_MCAN_IPC_PATH, "r", encoding="utf-8") as mf:
+        md = json.load(mf)
+      mti = int(md.get("turn_info", -1))
+      mdist = float(md.get("turn_dist_m", 0.0))
+      tbt_ok = (md.get("tbt_ready") is True or (md.get("tbt_ready") is None and md.get("sync_ok") is True))
+      if (md.get("alive") is True and md.get("ql_verified") is True
+          and md.get("gate_active") is True and tbt_ok
+          and 0.0 <= (time.monotonic() - float(md.get("ts_mono", -999.0))) <= 1.5
+          and mti > 0):
+        use_mcan = (turn_info < 0)
+        if (not use_mcan and mti in (1, 2, 3, 4, 7)
+            and 0.0 < mdist <= 600.0
+            and (turn_dist <= 0.0 or turn_dist > (mdist + 200.0))):
+          use_mcan = True
+        if use_mcan:
+          turn_info = mti
+          turn_dist = mdist
+          display_type = int(md.get("display_type", 0))
+          horizon_turn = False
+          if md.get("sync_ok") is True and getattr(self, "vehicle_navi_tbt_hold", None) is None:
+            mnti_raw = md.get("next_turn_info")
+            mnti = int(mnti_raw) if mnti_raw is not None else -1
+            mndist = float(md.get("next_turn_dist_m") or 0.0)
+            if 1 <= mnti <= 8 and mndist > 0.0:
+              self.xTurnInfoNext = mnti
+              self.xDistToTurnNext = float(turn_dist) + mndist
+    except Exception:
+      pass
+    return turn_info, turn_dist, display_type, horizon_turn
+
   def _apply_vehicle_navi_tbt(self, CS, delta_dist=0.0):
     self.vehicle_navi_guidance = None
     if (not getattr(self, "vehicleNaviRouteDrive", False) or self.external_navigation_active
@@ -1826,6 +1860,9 @@ class CarrotServ:
     turn_dist = float(getattr(CS, "vehicleNaviTurnDistance", 0.0))
     display_type = int(getattr(CS, "vehicleNaviTurnDisplayType", 0))
     horizon_turn = int(getattr(CS, "vehicleNaviTurnSource", 0)) == 2
+    turn_info, turn_dist, display_type, horizon_turn = self._merge_ev9_mcan_tbt(
+      turn_info, turn_dist, display_type, horizon_turn,
+    )
     if horizon_turn:
       # ADASIS owns its bounded intersection hold and route-reset lifecycle.
       # Never extend an old explicit TBT across this source transition.
